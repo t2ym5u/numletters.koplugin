@@ -30,6 +30,7 @@ local T                = require("ffi/util").template
 local MenuHelper = require("menu_helper")
 local Party      = require("party")
 local ScreenBase = require("screen_base")
+local Timer      = require("timer")
 local Board      = lrequire("board")
 local Match      = lrequire("match")
 
@@ -183,14 +184,15 @@ function TileRow:paintTo(bb, x, y)
 end
 
 -- ---------------------------------------------------------------------------
--- TimerBox — the countdown text, remembering where it was painted so a tick
--- refreshes only its own rectangle.
+-- TimerBox — the countdown text, centred in a box of fixed width that
+-- remembers where it was painted: a tick repaints and refreshes this box
+-- alone (ScreenBase:repaintPart), not the whole screen.
 -- ---------------------------------------------------------------------------
 
-local TimerBox = Widget:extend{ text_widget = nil }
+local TimerBox = Widget:extend{ width = nil, text_widget = nil }
 
 function TimerBox:getSize()
-    return self.text_widget:getSize()
+    return Geom:new{ w = self.width, h = self.text_widget:getSize().h }
 end
 
 function TimerBox:setText(text)
@@ -199,8 +201,8 @@ end
 
 function TimerBox:paintTo(bb, x, y)
     local sz = self.text_widget:getSize()
-    self.dimen = Geom:new{ x = x, y = y, w = sz.w, h = sz.h }
-    self.text_widget:paintTo(bb, x, y)
+    self.dimen = Geom:new{ x = x, y = y, w = self.width, h = sz.h }
+    self.text_widget:paintTo(bb, x + math.floor((self.width - sz.w) / 2), y)
 end
 
 function TimerBox:free()
@@ -229,10 +231,15 @@ end
 -- Timer
 -- ---------------------------------------------------------------------------
 
+-- The time left is read from a game-common Timer at each tick, not counted
+-- down one tick at a time: a slow repaint no longer lengthens the round, and
+-- the Timer stops while the reader sleeps (ScreenBase:onSuspend).
 function CLScreen:_startCountdown(duration)
+    self:_stopCountdown()
     self.time_remaining = duration
-    self:cancelScheduled()
-    self._tick_gen = (self._tick_gen or 0) + 1
+    self._clock_total   = duration
+    self._clock         = Timer:new()
+    self._clock:start()
     local gen = self._tick_gen
     self:schedule(1, function() self:_onTick(gen) end)
 end
@@ -240,27 +247,41 @@ end
 function CLScreen:_stopCountdown()
     self._tick_gen = (self._tick_gen or 0) + 1
     self:cancelScheduled()
+    if self._clock then
+        self.time_remaining = self:_secondsLeft()
+        self._clock:stop()
+        self._clock = nil
+    end
 end
 
+-- Whole seconds left in the round.
+function CLScreen:_secondsLeft()
+    if not self._clock then return self.time_remaining end
+    return math.max(0, self._clock_total - math.floor(self._clock:getElapsed()))
+end
+
+-- Once a second: only the timer box is repainted, and only when its text
+-- changes. Time up rebuilds the screen.
 function CLScreen:_onTick(gen)
     if gen ~= self._tick_gen then return end
-    self.time_remaining = math.max(0, self.time_remaining - 1)
-    if self.timer_widget then
-        self.timer_widget:setText(self:_timerText())
-        local box = self.timer_widget.dimen
-        UIManager:setDirty(self, function() return "fast", box or self.dimen end)
-    end
-    if self.time_remaining <= 0 then
-        -- Timer ended: switch to revealed state automatically
+    local left = self:_secondsLeft()
+    local changed = left ~= self.time_remaining
+    self.time_remaining = left
+    if left <= 0 then
         self:_onTimerEnd()
-    else
-        self:schedule(1, function() self:_onTick(gen) end)
+        return
     end
+    if changed and self.timer_widget then
+        self.timer_widget:setText(self:_timerText())
+        self:repaintPart(self.timer_widget)
+    end
+    self:schedule(1, function() self:_onTick(gen) end)
 end
 
 function CLScreen:_timerText()
-    local m = math.floor(self.time_remaining / 60)
-    local s = self.time_remaining % 60
+    local left = self:_secondsLeft()
+    local m = math.floor(left / 60)
+    local s = left % 60
     return string.format("%d:%02d", m, s)
 end
 
@@ -410,7 +431,7 @@ end
 function CLScreen:_buildTimer(budget_w, budget_h)
     self.timer_widget = nil
     if self.round_phase ~= "playing" then return nil end
-    self.timer_widget = TimerBox:new{ text_widget = TextWidget:new{
+    self.timer_widget = TimerBox:new{ width = budget_w, text_widget = TextWidget:new{
         text      = self:_timerText(),
         face      = pxFace(math.min(budget_w, budget_h) * (self.party and 0.14 or 0.10)),
         max_width = budget_w,
@@ -793,7 +814,7 @@ function CLScreen:_saveParty()
             numbers = b.numbers, target = b.target,
         },
         round_phase    = self.round_phase,
-        time_remaining = self.time_remaining,
+        time_remaining = self:_secondsLeft(),
     }, "party_state")
 end
 
